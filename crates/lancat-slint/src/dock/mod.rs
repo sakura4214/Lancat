@@ -47,6 +47,11 @@ const POLL_MOVE_MS: u64 = 16;
 const RECHECK_MS: u64 = 400;
 /// 输入框最近打过字的保持时间（旧版 ui.recentlyTyped）。
 const TYPED_HOLD: Duration = Duration::from_secs(8);
+/// DragLeave 后等一小会儿再撤掉拖放层：指针从停靠条移到面板/另一窗口时，
+/// OLE 会先给旧目标 DragLeave 再给新目标 DragEnter；真正的取消（例如 Arke
+/// 把拖拽收回自己的窗口）则不会再有 DragEnter。此前忽略停靠条的 DragLeave，
+/// 取消后 dragging_files / 拖放层会永久留着，面板看起来就像卡死。
+const DRAG_LEAVE_GRACE_MS: u64 = 250;
 
 /// 物理像素、虚拟桌面坐标。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -148,6 +153,8 @@ struct Dock {
     left_down: bool,
     press_outside: bool,
     dragging_files: bool,
+    /// 拖放代次：Enter/Drop 与每次 DragLeave 都递增，过期的延迟清理据此作废。
+    drag_epoch: u64,
     mv: Option<Move>,
     move_place: Option<(String, f64, usize)>,
     poll_ms: u64,
@@ -265,6 +272,18 @@ fn compute(d: &Dock) -> Option<Geo> {
     Some(Geo { dock, panel, scale: sc })
 }
 
+/// 拖拽打开时让面板直接贴住停靠条，盖掉正常的 2 物理像素间隙。
+/// 变形动画期间真正的面板和变形窗口都是点击穿透的；全屏的拖拽源（Arke）
+/// 只要看到光标下还是自己就会立即收回拖拽，所以拖拽路径不能留任何空隙。
+fn seat_against_dock(g: &mut Geo, edge: &str) {
+    match edge {
+        "left" => g.panel.x = g.dock.x + g.dock.w,
+        "right" => g.panel.x = g.dock.x - g.panel.w,
+        "top" => g.panel.y = g.dock.y + g.dock.h,
+        _ => g.panel.y = g.dock.y - g.panel.h,
+    }
+}
+
 // ------------------------------------------------------------------ public API
 
 /// 建停靠条、注册拖放、单实例消息窗口、启动轮询。面板窗口要先 show 过（停放状态）。
@@ -285,6 +304,7 @@ pub fn init(node: Arc<Node>, hooks: Hooks) {
         left_down: false,
         press_outside: false,
         dragging_files: false,
+        drag_epoch: 0,
         mv: None,
         move_place: None,
         poll_ms: 0,
@@ -390,7 +410,10 @@ pub fn open_panel(reason: &str) {
             d.entered = reason == "hover" || reason == "drag";
             d.inside = d.entered;
             d.leave_since = None;
-            if let Some(g) = compute(d) {
+            if let Some(mut g) = compute(d) {
+                if reason == "drag" {
+                    seat_against_dock(&mut g, &current_edge(d));
+                }
                 d.geo = Some(g);
             }
         }
@@ -399,7 +422,20 @@ pub fn open_panel(reason: &str) {
     let Some((first, geo, edge, dark)) = first else { return };
     if first {
         if let Some(g) = geo {
-            crate::win::panel_show_morph(g, edge, dark, ACCENT);
+            if reason == "drag" {
+                // 变形窗口（以及停放的真正面板）在动画期间是 WS_EX_TRANSPARENT，
+                // WindowFromPoint 会穿透到全屏的 Arke；Arke 的拖出守望一看到
+                // 光标又落在自己窗口上就返回 DRAGDROP_S_CANCEL，并继续自己的
+                // 内部拖拽（表现为“直接回到主页”，设备列表也消失）。
+                // 拖拽打开的这 1 秒里没有可命中的窗口，OLE 不可能把文件送到
+                // 面板。因此拖拽打开不走点击穿透的变形，直接把可命中的面板
+                // 淡入并贴住停靠条，让指针从停靠条移回面板时始终在 Lancat 上。
+                crate::dock::morph::abort();
+                crate::win::panel_show(g.panel);
+                log::debug!("drag open: direct hit-testable panel at {},{} {}x{}", g.panel.x, g.panel.y, g.panel.w, g.panel.h);
+            } else {
+                crate::win::panel_show_morph(g, edge, dark, ACCENT);
+            }
         }
         refresh_visual();
         schedule_poll(POLL_NEAR_MS);
@@ -580,7 +616,10 @@ pub fn on_update_alert(title: &str) {
 pub fn on_drag(ev: DragEvent) {
     match ev {
         DragEvent::Enter { panel, n, x, y } => {
-            with(|d| d.dragging_files = true);
+            with(|d| {
+                d.drag_epoch = d.drag_epoch.wrapping_add(1);
+                d.dragging_files = true;
+            });
             if !panel {
                 // 文件碰到停靠条：立刻打开（旧版同样 open_panel("drag")）
                 open_panel("drag");
@@ -598,13 +637,38 @@ pub fn on_drag(ev: DragEvent) {
             }
         }
         DragEvent::Leave { panel } => {
-            if panel {
-                with(|d| d.dragging_files = false);
-                hook(|h| (h.on_drag_hint)(None));
+            // 停靠条和面板都要清：Arke 在指针回到自己窗口时会主动取消拖拽，
+            // 此时 Lancat 可能只收到停靠条的 Leave（或停靠条→面板之间的 Leave），
+            // 只清 panel 的旧逻辑会把拖放遮罩和 dragging_files 永远留下。
+            // 延迟一个很短的窗口再清，让紧随其后的另一个目标（或再次进入的停靠条）
+            // 的 Enter 能取消这次清理，正常的 停靠条→面板 不发生闪烁。
+            let epoch = with(|d| {
+                d.drag_epoch = d.drag_epoch.wrapping_add(1);
+                d.drag_epoch
+            });
+            log::debug!("drag leave (panel: {panel}), grace {DRAG_LEAVE_GRACE_MS} ms");
+            if let Some(epoch) = epoch {
+                slint::Timer::single_shot(Duration::from_millis(DRAG_LEAVE_GRACE_MS), move || {
+                    let cleared = with(|d| {
+                        if d.drag_epoch == epoch && d.dragging_files {
+                            d.dragging_files = false;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if cleared == Some(true) {
+                        log::debug!("drag state cleared after leave (epoch {epoch})");
+                        hook(|h| (h.on_drag_hint)(None));
+                    }
+                });
             }
         }
         DragEvent::Drop { panel, files, x, y } => {
-            with(|d| d.dragging_files = false);
+            with(|d| {
+                d.drag_epoch = d.drag_epoch.wrapping_add(1);
+                d.dragging_files = false;
+            });
             hook(|h| (h.on_drag_hint)(None));
             if files.is_empty() {
                 return;

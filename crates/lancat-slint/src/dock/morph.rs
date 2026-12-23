@@ -110,6 +110,22 @@ pub fn running() -> bool {
     with(|s| s.anim.is_some() || s.fade.is_some()).unwrap_or(false)
 }
 
+/// 停止并隐藏正在运行的变形（不调用它的完成回调）。
+/// 供需要立刻显示真正、可命中面板的路径使用；旧动画的完成回调被丢弃，
+/// 因此之后不会再回来停放/改写新显示的面板。
+pub fn abort() {
+    let cb = with(|s| {
+        if s.anim.is_some() || s.fade.is_some() {
+            finish(s);
+            s.on_done.take()
+        } else {
+            None
+        }
+    })
+    .flatten();
+    drop(cb);
+}
+
 fn ensure() -> bool {
     if S.with(|s| s.borrow().is_some()) {
         return true;
